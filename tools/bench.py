@@ -4,10 +4,12 @@ Usage:
     python tools/bench.py
     python tools/bench.py --scale small
     python tools/bench.py --scale large
+    python tools/bench.py --scale tenfold
 """
 
 import argparse
 import sys
+import tracemalloc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,16 +21,22 @@ from corpus import expected, malformed_queries, malformed_rows, make_corpus, qua
 import qcache  # noqa: E402
 import qcache.index as index_module  # noqa: E402
 
-ACC_MIN = 0.90
-BYTES_MAX = 7200
-BYTES_SECOND_MAX = 7900
+ACC_MIN = 0.95
+BYTES_MAX = 6702
+BYTES_SECOND_MAX = 6990
 CACHE_CAPACITY = 64
 TOTAL_KEYS = 70
 
 PROFILES = {
-    "small": {"rows": 600, "queries": 300, "query_ops": 620, "ingest_ops": 5000, "index_ops": 3500},
-    "large": {"rows": 1200, "queries": 600, "query_ops": 1050, "ingest_ops": 10000, "index_ops": 5800},
+    "small": {"rows": 600, "queries": 300, "query_ops": 519, "index_reads": 68,
+              "ingest_ops": 4410, "index_ops": 2520, "bytes_second": 7393},
+    "large": {"rows": 1200, "queries": 600, "query_ops": 904, "index_reads": 91,
+              "ingest_ops": 8820, "index_ops": 5040, "bytes_second": 7405},
+    "tenfold": {"rows": 12000, "queries": 6000, "query_ops": 7279, "index_reads": 386,
+                "ingest_ops": 88200, "index_ops": 50400, "bytes_second": 7536,
+                "peak_kib": 5936},
 }
+DEFAULT_SCALES = ("small", "large")
 
 
 def count_examine():
@@ -67,9 +75,12 @@ def run(scale):
     truth = expected(train, query_rows)
 
     calls, original = count_examine()
+    tracemalloc.start()
     try:
         out = safe(lambda: qcache.run(train, query_rows, truth), {})
+        _current, peak = tracemalloc.get_traced_memory()
     finally:
+        tracemalloc.stop()
         index_module.Index.examine = original
     if not out:
         out = {"answers": [], "snapshot": b"", "report": {}}
@@ -120,12 +131,17 @@ def run(scale):
           % (summary.get("query_ops"), profile["query_ops"],
              (summary.get("query_ops") or 10 ** 9) <= profile["query_ops"]))
     print("  index_reads       current %-8s ceil %-6d ok=%s (calls %d)"
-          % (summary.get("index_reads"), 140, (summary.get("index_reads") or 10 ** 9) <= 140, calls["n"]))
+          % (summary.get("index_reads"), profile["index_reads"],
+             (summary.get("index_reads") or 10 ** 9) <= profile["index_reads"], calls["n"]))
     print("  snapshot_bytes    current %-8s ceil %-6d ok=%s"
           % (summary.get("bytes"), BYTES_MAX, (summary.get("bytes") or 10 ** 9) <= BYTES_MAX))
+    if "peak_kib" in profile:
+        peak_kib = peak / 1024.0
+        print("  peak_memory       current %-8.0f KiB ceil %-6d ok=%s"
+              % (peak_kib, profile["peak_kib"], peak_kib <= profile["peak_kib"]))
     print("  snapshot_bytes#2  current %-8s ceil %-6d ok=%s"
-          % (second_bytes, BYTES_SECOND_MAX,
-             isinstance(second_bytes, int) and second_bytes <= BYTES_SECOND_MAX))
+          % (second_bytes, profile.get("bytes_second", BYTES_SECOND_MAX),
+             isinstance(second_bytes, int) and second_bytes <= profile.get("bytes_second", BYTES_SECOND_MAX)))
     print("  ingest_ops        current %-8s ceil %-6d ok=%s"
           % (summary.get("ingest_ops"), profile["ingest_ops"],
              (summary.get("ingest_ops") or 10 ** 9) <= profile["ingest_ops"]))
@@ -153,7 +169,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--scale", choices=sorted(PROFILES), default=None)
     args = parser.parse_args()
-    for scale in ([args.scale] if args.scale else sorted(PROFILES)):
+    for scale in ([args.scale] if args.scale else DEFAULT_SCALES):
         run(scale)
         print()
 

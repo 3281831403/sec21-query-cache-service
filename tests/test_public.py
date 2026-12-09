@@ -13,9 +13,9 @@ from corpus import expected, malformed_rows, make_corpus, quality  # noqa: E402
 
 import qcache  # noqa: E402
 
-ACC_MIN = 0.90
-BYTES_MAX = 7200
-QUERY_OPS_MAX = 620
+ACC_MIN = 0.95
+BYTES_MAX = 6702
+QUERY_OPS_MAX = 389
 CACHE_CAPACITY = 64
 
 
