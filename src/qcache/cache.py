@@ -31,13 +31,14 @@ Contract
 
 from __future__ import annotations
 
-import json
+import zlib
 
 from .ingest import bump
 
 DEFAULT_CAPACITY = 64
 HEADER = b"QCC1"
 KIND_ORDER = ("host", "path", "region", "band")
+_LEVEL = 9
 
 
 class Cache:
@@ -48,29 +49,67 @@ class Cache:
         self._capacity = max(1, int(capacity))
         self._items = {}
 
+    def _purge_stale(self):
+        """Drop entries filled from an older index version."""
+        version = self._index.version
+        stale = [key for key, slot in self._items.items() if slot["version"] != version]
+        for key in stale:
+            del self._items[key]
+
     def lookup(self, kind, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
-        if slot is None:
+        key = (kind, value)
+        slot = self._items.get(key)
+        if slot is None or slot["version"] != self._index.version:
+            if slot is not None:
+                del self._items[key]
             bump(meter, "cache_misses")
             return None
+        # Refresh recency: a hit makes this the most recently used entry.
+        del self._items[key]
+        self._items[key] = slot
         bump(meter, "cache_hits")
-        return slot["stat"]
+        stat = slot["stat"]
+        return {"n": stat["n"], "top": list(stat["top"])}
 
     def store(self, kind, value, stat, meter=None):
-        self._items[value] = {"kind": kind, "stat": stat}
+        key = (kind, value)
+        if key in self._items:
+            del self._items[key]
+        self._items[key] = {
+            "kind": kind,
+            "stat": {"n": int(stat["n"]), "top": list(stat["top"])},
+            "version": self._index.version,
+        }
+        while len(self._items) > self._capacity:
+            oldest = next(iter(self._items))
+            del self._items[oldest]
 
     def peek(self, kind, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._items.get((kind, value))
+        if slot is None or slot["version"] != self._index.version:
+            return None
+        return slot["stat"]
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["kind"], value, slot["stat"]["n"], slot["stat"]["top"])
-                for value, slot in self._items.items()]
+        self._purge_stale()
+        out = [
+            (slot["kind"], value, slot["stat"]["n"], list(slot["stat"]["top"]))
+            for (kind, value), slot in self._items.items()
+        ]
+        out.sort(key=lambda entry: (entry[0], entry[1]))
+        return out
+
+    def body(self):
+        """Sorted plain-text form of the live entries, one line per key."""
+        lines = [
+            "%s %s %d %s" % (kind, value, n, ",".join(top))
+            for kind, value, n, top in self.entries()
+        ]
+        return "\n".join(lines).encode("utf-8")
 
     def dump(self, meter=None):
-        payload = [[kind, value, n, top] for kind, value, n, top in self.entries()]
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return HEADER + zlib.compress(self.body(), _LEVEL)

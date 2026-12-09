@@ -39,19 +39,46 @@ COUNTERS = (
 )
 
 
+def _counter(metrics, name):
+    return int(metrics.get(name, 0))
+
+
 def build(hits, truth=None, metrics=None):
     """Build the operational summary for ``hits``."""
     metrics = metrics or {}
-    digest = hashlib.sha256(
-        "".join(hit["qid"] for hit in hits).encode("utf-8")
-    ).hexdigest()
+    hits = list(hits or [])
+    correct = 0
+    if truth:
+        for hit in hits:
+            wanted = truth.get(hit["qid"])
+            if wanted is None:
+                continue
+            if int(hit["count"]) == int(wanted[0]) and list(hit["top"]) == list(wanted[1]):
+                correct += 1
     answered = len(hits)
-    cache_hits = int(metrics.get("cache_hits", 0))
+    ordered = sorted(hits, key=lambda hit: hit["qid"])
+    digest = hashlib.sha256(
+        "\n".join(
+            "%s:%d:%s" % (hit["qid"], int(hit["count"]), ",".join(hit["top"]))
+            for hit in ordered
+        ).encode("utf-8")
+    ).hexdigest()
     return {
+        "rows_seen": _counter(metrics, "rows_seen"),
+        "accepted": _counter(metrics, "accepted"),
+        "rejected": _counter(metrics, "rejected"),
+        "queries_seen": _counter(metrics, "queries_seen"),
         "queries_answered": answered,
-        "rows_seen": int(metrics.get("rows_seen", 0)),
-        "accepted": int(metrics.get("accepted", 0)),
-        "cache_hits": cache_hits,
-        "cache_misses": int(metrics.get("cache_misses", 0)),
+        "queries_rejected": _counter(metrics, "queries_rejected"),
+        "correct": correct,
+        "accuracy": (float(correct) / answered) if answered else 0.0,
+        "ingest_ops": _counter(metrics, "ingest_ops"),
+        "index_ops": _counter(metrics, "index_ops"),
+        "query_ops": _counter(metrics, "query_ops"),
+        "index_reads": _counter(metrics, "index_reads"),
+        "cache_hits": _counter(metrics, "cache_hits"),
+        "cache_misses": _counter(metrics, "cache_misses"),
+        "entries": _counter(metrics, "entries"),
+        "cache_entries": _counter(metrics, "cache_entries"),
         "digest": digest,
     }

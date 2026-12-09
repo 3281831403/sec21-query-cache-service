@@ -33,8 +33,10 @@ Contract
 Cost model
 ----------
 A kept record costs one ``ingest_ops`` unit per schema field plus one
-duplicate check, i.e. seven units.  Parsing a query is not charged to
-``query_ops``; that counter covers cache lookups and index reads only.
+duplicate check, i.e. seven units.  A refused record costs one unit per
+field examined up to and including the one that fails.  Parsing a query is
+not charged to ``query_ops``; that counter covers cache lookups and index
+reads only.
 """
 
 from __future__ import annotations
@@ -66,10 +68,36 @@ def bump(meter, key, n=1):
         meter[key] = meter.get(key, 0) + n
 
 
+def _token(value, chars, max_len, case=None):
+    """Canonical token, or ``None`` when the value is not one."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if case == "lower":
+        value = value.lower()
+    elif case == "upper":
+        value = value.upper()
+    if not value or len(value) > max_len:
+        return None
+    for char in value:
+        if char not in chars:
+            return None
+    return value
+
+
+def _integer(value, low, high):
+    """The int itself when in range, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < low or value > high:
+        return None
+    return value
+
+
 def normalize_record(raw, meter=None):
-    """Check the shape of one raw row and return it field by field."""
+    """Check one raw row field by field and return its canonical form."""
     if not isinstance(raw, dict):
-        bump(meter, "ingest_ops", len(SCHEMA))
+        bump(meter, "ingest_ops")
         raise Rejected("not-a-mapping")
     out = {}
     for name in SCHEMA:
@@ -77,35 +105,84 @@ def normalize_record(raw, meter=None):
         if name not in raw:
             raise Rejected("missing:" + name)
         value = raw[name]
-        if isinstance(value, str):
-            value = value.strip()
-            bump(meter, "ingest_ops", len(value))
-            if not value:
-                raise Rejected("bad:" + name)
+        if name == "rid":
+            value = _token(value, _RID_CHARS, MAX_RID)
+        elif name == "ts":
+            value = _integer(value, 1, MAX_TS)
+        elif name == "host":
+            value = _token(value, _WORD_CHARS, MAX_HOST, "lower")
+        elif name == "path":
+            value = _token(value, _PATH_CHARS, MAX_PATH, "lower")
+            if value is not None and not value.startswith("/"):
+                value = None
+        elif name == "region":
+            value = _token(value, _RID_CHARS, MAX_RID, "upper")
+            if value not in REGIONS:
+                value = None
+        else:  # status
+            value = _integer(value, 100, 599)
+        if value is None:
+            raise Rejected("bad:" + name)
         out[name] = value
     return out
 
 
 def normalize_query(raw, meter=None):
-    """Check that a raw query carries the four expected names."""
+    """Check one raw request and return its canonical form."""
     if not isinstance(raw, dict):
         raise Rejected("not-a-mapping")
     for name in ("qid", "field", "value", "k"):
         if name not in raw:
             raise Rejected("missing:" + name)
+    qid = _token(raw["qid"], _RID_CHARS, MAX_RID)
+    if qid is None:
+        raise Rejected("bad:qid")
+    field = raw["field"]
+    if not isinstance(field, str):
+        raise Rejected("bad:field")
+    field = field.strip().lower()
+    if field not in QUERY_FIELDS:
+        raise Rejected("bad:field")
     value = raw["value"]
-    if isinstance(value, str):
-        value = value.strip()
-    return {"qid": raw["qid"], "field": raw["field"], "value": value, "k": raw["k"]}
+    if not isinstance(value, str):
+        raise Rejected("bad:value")
+    value = value.strip()
+    if field == "host":
+        value = _token(value, _WORD_CHARS, MAX_HOST, "lower")
+    elif field == "path":
+        value = _token(value, _PATH_CHARS, MAX_PATH, "lower")
+        if value is not None and not value.startswith("/"):
+            value = None
+    elif field == "region":
+        value = value.upper()
+        if value not in REGIONS:
+            value = None
+    else:  # band
+        value = value.lower()
+        if value not in BANDS:
+            value = None
+    if value is None:
+        raise Rejected("bad:value")
+    k = _integer(raw["k"], 1, MAX_K)
+    if k is None:
+        raise Rejected("bad:k")
+    return {"qid": qid, "field": field, "value": value, "k": k}
 
 
 def ingest_batch(rows, meter=None):
     """Normalise a batch of rows, keeping the rows that parse."""
     accepted = []
     rejected = []
+    seen = set()
     for position, raw in enumerate(rows):
         try:
-            accepted.append(normalize_record(raw, meter))
+            record = normalize_record(raw, meter)
+            bump(meter, "ingest_ops")
+            rid = record["rid"]
+            if rid in seen:
+                raise Rejected("duplicate:rid")
+            seen.add(rid)
+            accepted.append(record)
         except Rejected as exc:
             rejected.append({"index": position, "reason": str(exc)})
     return {"accepted": accepted, "rejected": rejected}
@@ -115,9 +192,15 @@ def query_batch(queries, meter=None):
     """Normalise a batch of queries, keeping the queries that parse."""
     accepted = []
     rejected = []
+    seen = set()
     for position, raw in enumerate(queries):
         try:
-            accepted.append(normalize_query(raw, meter))
+            query = normalize_query(raw, meter)
+            qid = query["qid"]
+            if qid in seen:
+                raise Rejected("duplicate:qid")
+            seen.add(qid)
+            accepted.append(query)
         except Rejected as exc:
             rejected.append({"index": position, "reason": str(exc)})
     return {"accepted": accepted, "rejected": rejected}

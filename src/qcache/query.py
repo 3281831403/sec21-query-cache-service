@@ -24,20 +24,27 @@ from __future__ import annotations
 from .ingest import bump
 
 
+def _read_index(index, kind, value, meter=None):
+    """Read one key straight from the index: two units plus one index read."""
+    stat = index.examine(kind, value, meter)
+    bump(meter, "query_ops", 2)
+    bump(meter, "index_reads")
+    return stat
+
+
 def answer(index, cache, query, meter=None):
-    """Answer one canonical query by walking the stored records."""
+    """Answer one canonical query through the cache in front of the index."""
     field = query["field"]
     value = query["value"]
     size = int(query["k"])
-    count = 0
-    tops = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            count += 1
-            tops.append(record["rid"])
-    tops.sort()
-    return {"qid": query["qid"], "count": count, "top": tops[:size]}
+    if cache is None:
+        stat = _read_index(index, field, value, meter)
+    else:
+        stat = cache.lookup(field, value, meter)
+        if stat is None:
+            stat = _read_index(index, field, value, meter)
+            cache.store(field, value, stat, meter)
+    return {"qid": query["qid"], "count": int(stat["n"]), "top": list(stat["top"][:size])}
 
 
 def answer_all(index, cache, queries, meter=None):

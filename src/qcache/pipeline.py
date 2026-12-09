@@ -30,13 +30,15 @@ Contract
 
 from __future__ import annotations
 
-import json
+import zlib
 
 from . import cache as cache_module
 from . import index as index_module
 from . import ingest, query as query_module, report as report_module
 
 HEADER = b"QCS1"
+_SEPARATOR = b"\n#\n"
+_LEVEL = 9
 
 
 class Pipeline:
@@ -58,37 +60,50 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
+        seen = set()
+        accepted = 0
+        rejected = 0
         for raw in rows:
             try:
-                ingest.normalize_record(raw, self._meter)
+                record = ingest.normalize_record(raw, self._meter)
+                ingest.bump(self._meter, "ingest_ops")
+                rid = record["rid"]
+                if rid in seen:
+                    raise ingest.Rejected("duplicate:rid")
+                seen.add(rid)
             except ingest.Rejected:
-                pass
-        batch = ingest.ingest_batch(rows, self._meter)
-        for record in batch["accepted"]:
+                rejected += 1
+                continue
             self._index.add(record, self._meter)
+            accepted += 1
         ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        ingest.bump(self._meter, "accepted", accepted)
+        ingest.bump(self._meter, "rejected", rejected)
+        return {"accepted": accepted, "rejected": rejected}
 
     def query(self, rows):
         rows = list(rows)
-        self._answers = query_module.answer_all(self._index, self._cache, rows, self._meter)
+        batch = ingest.query_batch(rows, self._meter)
+        self._answers = query_module.answer_all(self._index, self._cache, batch["accepted"], self._meter)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        ingest.bump(self._meter, "queries_answered", len(batch["accepted"]))
+        ingest.bump(self._meter, "queries_rejected", len(batch["rejected"]))
         return self._answers
 
     def metrics(self):
-        return dict(self._meter)
+        meter = dict(self._meter)
+        meter["entries"] = self._index.entries()
+        meter["cache_entries"] = len(self._cache.entries())
+        return meter
 
     def snapshot(self):
-        payload = {
-            "records": self._index.records,
-            "cache": self._cache.entries(),
-        }
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = self._index.body() + _SEPARATOR + self._cache.body()
+        return HEADER + zlib.compress(body, _LEVEL)
 
     def report(self, truth=None):
-        return report_module.build(self._answers, truth, self.metrics())
+        summary = report_module.build(self._answers, truth, self.metrics())
+        summary["bytes"] = len(self.snapshot())
+        return summary
 
 
 def run(rows, queries, truth=None):
@@ -97,5 +112,5 @@ def run(rows, queries, truth=None):
     pipe.ingest(rows)
     answers = pipe.query(queries)
     snapshot = pipe.snapshot()
-    summary = report_module.build(answers, truth, pipe.metrics())
+    summary = pipe.report(truth)
     return {"answers": answers, "report": summary, "snapshot": snapshot, "bytes": len(snapshot)}

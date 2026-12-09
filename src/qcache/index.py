@@ -41,14 +41,14 @@ Contract
 
 from __future__ import annotations
 
-import json
+import zlib
 
 from .ingest import bump
 
 KINDS = ("host", "path", "region", "band")
 TOP = 5
 HEADER = b"QCI1"
-BUILD_KINDS = ("host", "region")
+_LEVEL = 9
 
 
 def band_of(status):
@@ -77,46 +77,59 @@ class Index:
 
     def __init__(self):
         self._stats = {}
-        self.records = []
+        self._version = 0
+
+    @property
+    def version(self):
+        return self._version
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        for _round in range(2):
-            for kind in BUILD_KINDS:
-                bump(meter, "index_ops")
-                value = key_of(kind, record)
-                cell = self._stats.get((kind, value))
-                if cell is None:
-                    cell = [0, []]
-                    self._stats[(kind, value)] = cell
-                cell[0] += 1
-                _offer(cell[1], record["rid"])
+        self._version += 1
+        for kind in KINDS:
+            bump(meter, "index_ops")
+            value = key_of(kind, record)
+            cell = self._stats.get((kind, value))
+            if cell is None:
+                cell = [0, []]
+                self._stats[(kind, value)] = cell
+            cell[0] += 1
+            _offer(cell[1], record["rid"])
 
     def examine(self, kind, value, meter=None):
         cell = self._stats.get((kind, value))
         if cell is None:
             return {"n": 0, "top": []}
-        return {"n": cell[0], "top": cell[1]}
+        return {"n": cell[0], "top": list(cell[1])}
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
+
+    def body(self):
+        """Sorted plain-text form of every cell, one line per key."""
+        lines = []
+        for kind, value in sorted(self._stats):
+            cell = self._stats[(kind, value)]
+            lines.append("%s %s %d %s" % (kind, value, cell[0], ",".join(cell[1])))
+        return "\n".join(lines).encode("utf-8")
 
     def dump(self, meter=None):
-        cells = [[kind, value, cell[0], cell[1]] for (kind, value), cell in self._stats.items()]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return HEADER + zlib.compress(self.body(), _LEVEL)
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for kind, value, n, top in payload.get("cells", []):
-            instance._stats[(kind, value)] = [int(n), list(top)]
+        body = zlib.decompress(data[len(HEADER):]).decode("utf-8")
+        for line in body.splitlines():
+            if not line:
+                continue
+            kind, value, n, rids = line.split(" ")
+            instance._stats[(kind, value)] = [int(n), rids.split(",") if rids else []]
+        # Every accepted record touched exactly one cell per family, so the
+        # total of all counters is ``len(KINDS)`` times the record count.
+        instance._version = sum(cell[0] for cell in instance._stats.values()) // max(1, len(KINDS))
         return instance
